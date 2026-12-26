@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{marker::PhantomData, mem::MaybeUninit};
 
 use crate::aabb::{Aabb, Bounded, IntersectsAabb};
@@ -367,6 +368,9 @@ impl<T: BHValue, const D: usize> BvhNode<T, D> {
 pub struct Shapes<'a, S> {
     ptr: *mut S,
     len: usize,
+    /// Number of leaf nodes written so far, across all threads. Used to verify that the executor
+    /// built every subtree before the node vector is treated as initialized.
+    leaves_built: AtomicUsize,
     marker: PhantomData<&'a S>,
 }
 
@@ -393,6 +397,13 @@ impl<S> Shapes<'_, S> {
                 .unwrap()
                 .set_bh_node_index(node_index);
         }
+        // A leaf is written exactly once per shape, so this counts finished leaves.
+        self.leaves_built.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Returns true if a leaf was written for every shape, which implies every node was written.
+    pub(crate) fn all_leaves_built(&self) -> bool {
+        self.leaves_built.load(Ordering::Acquire) == self.len
     }
 
     /// Returns a reference to the Shape found at shape_index.
@@ -412,13 +423,17 @@ impl<S> Shapes<'_, S> {
         Shapes {
             ptr: slice.as_mut_ptr(),
             len: slice.len(),
+            leaves_built: AtomicUsize::new(0),
             marker: PhantomData,
         }
     }
 }
 
 unsafe impl<S: Send> Send for Shapes<'_, S> {}
-unsafe impl<S> Sync for Shapes<'_, S> {}
+// Shared access to Shapes lets executor threads each mutate their own disjoint shapes (through
+// `set_node_index`) and read them (through `get`). Moving those `&mut S` to other threads requires
+// `S: Send`. `S: Sync` is not needed, because no element is ever accessed from two threads at once.
+unsafe impl<S: Send> Sync for Shapes<'_, S> {}
 
 /// Holds the arguments for calling build.
 pub struct BvhNodeBuildArgs<'a, S, T: BHValue, const D: usize> {

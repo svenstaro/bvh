@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## Unreleased
+- Fix undefined behavior in `Bvh::build_with_executor` when the executor does not build every subtree it is given (for example, it drops or `mem::forget`s a `BvhNodeBuildArgs`). The build now panics instead of returning a `Bvh` with uninitialized nodes. [#179](https://github.com/svenstaro/bvh/issues/179)
+- **Breaking change (soundness fix):** `Shapes` is now `Sync` only when `S: Send`. Previously it was `Sync` for any `S`, which let non-`Send` shapes such as `Rc` be accessed from executor threads. Code that compiled before only fails if it moved shapes across threads while they were not `Send`.
+
 ## 0.13.0 - 2026-10-12
 - The `simd` feature no longer requires nightly Rust and is now enabled by default.
 - Port benchmarks from the unstable `#[bench]` harness to [`divan`](https://crates.io/crates/divan). Benches now live in `benches/` and run on stable via `cargo bench`; the nightly-only `bench` feature is removed. [#7](https://github.com/svenstaro/bvh/issues/7)
