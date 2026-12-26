@@ -48,7 +48,52 @@ impl<T: BHValue, const D: usize> Bvh<T, D> {
     /// The executor parameter allows you to parallelize the build of the [`Bvh`]. Using something like rayon::join.
     /// You must call either build or build_with_executor on both arguments in order to succesfully complete the build.
     ///
+    /// # Panics
+    ///
+    /// Panics if the executor does not build every subtree it is given, for example when it drops
+    /// or `mem::forget`s one of the [`BvhNodeBuildArgs`].
+    ///
+    /// The executor may run subtrees on other threads, so the shapes must be [`Send`]:
+    ///
+    /// ```compile_fail
+    /// use bvh::aabb::{Aabb, Bounded};
+    /// use bvh::bounding_hierarchy::BHShape;
+    /// use bvh::bvh::Bvh;
+    /// use nalgebra::Point3;
+    /// use std::rc::Rc;
+    ///
+    /// struct Shape {
+    ///     pos: Point3<f32>,
+    ///     index: usize,
+    ///     _not_send: Rc<()>,
+    /// }
+    /// impl Bounded<f32, 3> for Shape {
+    ///     fn aabb(&self) -> Aabb<f32, 3> {
+    ///         Aabb::with_bounds(self.pos, self.pos)
+    ///     }
+    /// }
+    /// impl BHShape<f32, 3> for Shape {
+    ///     fn set_bh_node_index(&mut self, index: usize) {
+    ///         self.index = index;
+    ///     }
+    ///     fn bh_node_index(&self) -> usize {
+    ///         self.index
+    ///     }
+    /// }
+    /// let mut shapes = vec![
+    ///     Shape { pos: Point3::new(0.0, 0.0, 0.0), index: 0, _not_send: Rc::new(()) },
+    ///     Shape { pos: Point3::new(1.0, 0.0, 0.0), index: 0, _not_send: Rc::new(()) },
+    /// ];
+    /// Bvh::build_with_executor(&mut shapes, |l, r| {
+    ///     std::thread::scope(|s| {
+    ///         s.spawn(move || l.build());
+    ///         r.build();
+    ///     });
+    /// });
+    /// ```
+    ///
     /// [`Bvh`]: crate::bvh::Bvh
+    /// [`BvhNodeBuildArgs`]: crate::bvh::BvhNodeBuildArgs
     ///
     pub fn build_with_executor<Shape: BHShape<T, D>>(
         shapes: &mut [Shape],
@@ -86,9 +131,18 @@ impl<T: BHValue, const D: usize> Bvh<T, D> {
             executor,
         );
 
+        // Every node is written when every leaf is written. Check this before treating the
+        // uninitialized nodes as initialized. Panicking here drops nothing that needs dropping,
+        // because `nodes` still has length 0 and `BvhNode` has no `Drop`.
+        assert!(
+            shapes.all_leaves_built(),
+            "build_with_executor: the executor did not build every subtree it was given"
+        );
+
         // SAFETY
         // The vec is allocated with this capacity above and is only mutated through slice methods so
-        // it is guaranteed that the allocated size has not changed.
+        // it is guaranteed that the allocated size has not changed. All `expected_node_count` nodes
+        // are initialized, because every leaf was written (checked above).
         unsafe {
             nodes.set_len(expected_node_count);
         }
