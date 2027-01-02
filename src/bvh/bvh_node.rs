@@ -103,6 +103,49 @@ impl<T: BHValue, const D: usize> BvhNode<T, D> {
             return None;
         }
 
+        // Two shapes admit only one non-empty binary split, so skip bucket SAH evaluation.
+        if indices.len() == 2 {
+            let (child_l_indices, child_r_indices) = indices.split_at_mut(1);
+            let child_l_aabb = shapes.get(child_l_indices[0]).aabb();
+            let child_r_aabb = shapes.get(child_r_indices[0]).aabb();
+            let child_l_index = node_index + 1;
+            let child_r_index = child_l_index + 1;
+
+            nodes[0].write(BvhNode::Node {
+                parent_index,
+                child_l_aabb,
+                child_l_index,
+                child_r_aabb,
+                child_r_index,
+            });
+
+            let (l_nodes, r_nodes) = nodes[1..].split_at_mut(1);
+            // Single-shape children immediately write leaves in `prep_build` without reading
+            // `centroid_bounds`, so avoid redundant `center()` computation here.
+            return Some((
+                BvhNodeBuildArgs {
+                    shapes,
+                    indices: child_l_indices,
+                    nodes: l_nodes,
+                    parent_index: node_index,
+                    depth: depth + 1,
+                    node_index: child_l_index,
+                    aabb_bounds: child_l_aabb,
+                    centroid_bounds: child_l_aabb,
+                },
+                BvhNodeBuildArgs {
+                    shapes,
+                    indices: child_r_indices,
+                    nodes: r_nodes,
+                    parent_index: node_index,
+                    depth: depth + 1,
+                    node_index: child_r_index,
+                    aabb_bounds: child_r_aabb,
+                    centroid_bounds: child_r_aabb,
+                },
+            ));
+        }
+
         // Find the axis along which the shapes are spread the most.
         let split_axis = centroid_bounds.largest_axis();
         let split_axis_size = centroid_bounds.max[split_axis] - centroid_bounds.min[split_axis];
@@ -111,9 +154,9 @@ impl<T: BHValue, const D: usize> BvhNode<T, D> {
         let (
             (child_l_aabb, child_l_centroid, child_l_indices),
             (child_r_aabb, child_r_centroid, child_r_indices),
-        ) = if split_axis_size < T::epsilon() {
-            // In this branch the shapes lie too close together so that splitting them in a
-            // sensible way is not possible. Instead we just split the list of shapes in half.
+        ) = if !split_axis_size.is_finite() || split_axis_size < T::epsilon() {
+            // In this branch the shapes lie too close together (or span overflows) so that
+            // splitting them into buckets is not sensible. Split the list of shapes in half.
             let (child_l_indices, child_r_indices) = indices.split_at_mut(indices.len() / 2);
             let (child_l_aabb, child_l_centroid) = joint_aabb_of_shapes(child_l_indices, shapes);
             let (child_r_aabb, child_r_centroid) = joint_aabb_of_shapes(child_r_indices, shapes);
@@ -198,6 +241,9 @@ impl<T: BHValue, const D: usize> BvhNode<T, D> {
                 b.clear();
             }
 
+            let min_c = centroid_bounds.min[split_axis];
+            let scale = (T::from(NUM_BUCKETS).unwrap() - T::from(0.01).unwrap()) / split_axis_size;
+
             // In this branch the `split_axis_size` is large enough to perform meaningful splits.
             // We start by assigning the shapes to `Bucket`s.
             for idx in indices.iter() {
@@ -205,66 +251,55 @@ impl<T: BHValue, const D: usize> BvhNode<T, D> {
                 let shape_aabb = shape.aabb();
                 let shape_center = shape_aabb.center();
 
-                // Get the relative position of the shape centroid `[0.0..1.0]`.
-                let bucket_num_relative =
-                    (shape_center[split_axis] - centroid_bounds.min[split_axis]) / split_axis_size;
+                // Map the centroid offset onto `[0..NUM_BUCKETS)` using a single hoisted scale.
+                let s = (shape_center[split_axis] - min_c) * scale;
+                let bucket_num = s.to_i32().map_or_else(
+                    || if s >= T::zero() { NUM_BUCKETS - 1 } else { 0 },
+                    |b| b.clamp(0, (NUM_BUCKETS - 1) as i32) as usize,
+                );
 
-                // Convert that to the actual `Bucket` number.
-                let bucket_num = (bucket_num_relative
-                    * (T::from(NUM_BUCKETS).unwrap() - T::from(0.01).unwrap()))
-                .to_usize()
-                .unwrap();
-
-                // Extend the selected `Bucket` and add the index to the actual bucket.
-                buckets[bucket_num].add_aabb(&shape_aabb);
+                // Extend the selected `Bucket` using the already-computed center.
+                buckets[bucket_num].add_bounds(&shape_aabb, &shape_center);
                 bucket_assignments[bucket_num].push(*idx);
             }
 
-            // Compute the costs for each configuration and select the best configuration.
-            let mut min_bucket = 0;
-            let mut min_cost = T::infinity();
-            let mut child_l_aabb = Aabb::empty();
-            let mut child_l_centroid = Aabb::empty();
-            let mut child_r_aabb = Aabb::empty();
-            let mut child_r_centroid = Aabb::empty();
-            for i in 0..(NUM_BUCKETS - 1) {
-                let (l_buckets, r_buckets) = buckets.split_at(i + 1);
-                let child_l = l_buckets.iter().fold(Bucket::empty(), Bucket::join_bucket);
-                let child_r = r_buckets.iter().fold(Bucket::empty(), Bucket::join_bucket);
+            let (min_bucket, child_l, child_r) =
+                select_best_split(&buckets, aabb_bounds.surface_area());
 
-                let cost = (T::from(child_l.size).unwrap() * child_l.aabb.surface_area()
-                    + T::from(child_r.size).unwrap() * child_r.aabb.surface_area())
-                    / aabb_bounds.surface_area();
-                if cost < min_cost {
-                    min_bucket = i;
-                    min_cost = cost;
-                    child_l_aabb = child_l.aabb;
-                    child_l_centroid = child_l.centroid;
-                    child_r_aabb = child_r.aabb;
-                    child_r_centroid = child_r.centroid;
-                }
-            }
-            // Join together all index buckets.
-            // split input indices, loop over assignments and assign
-            let (l_assignments, r_assignments) = bucket_assignments.split_at_mut(min_bucket + 1);
-
-            let mut l_count = 0;
-            for group in l_assignments.iter() {
-                l_count += group.len();
+            // Guard against degenerate float inputs where every shape lands on one side.
+            let l_count = child_l.size;
+            if l_count == 0 || l_count == indices.len() {
+                let (child_l_indices, child_r_indices) = indices.split_at_mut(indices.len() / 2);
+                let (child_l_aabb, child_l_centroid) =
+                    joint_aabb_of_shapes(child_l_indices, shapes);
+                let (child_r_aabb, child_r_centroid) =
+                    joint_aabb_of_shapes(child_r_indices, shapes);
+                return (
+                    (child_l_aabb, child_l_centroid, child_l_indices),
+                    (child_r_aabb, child_r_centroid, child_r_indices),
+                );
             }
 
+            // Copy contiguous bucket assignments back into `indices`.
+            let (l_assignments, r_assignments) = bucket_assignments.split_at(min_bucket + 1);
             let (child_l_indices, child_r_indices) = indices.split_at_mut(l_count);
 
-            for (l_i, shape_index) in l_assignments.iter().flatten().enumerate() {
-                child_l_indices[l_i] = *shape_index;
+            let mut offset = 0;
+            for group in l_assignments {
+                let len = group.len();
+                child_l_indices[offset..offset + len].copy_from_slice(group);
+                offset += len;
             }
-            for (r_i, shape_index) in r_assignments.iter().flatten().enumerate() {
-                child_r_indices[r_i] = *shape_index;
+            let mut offset = 0;
+            for group in r_assignments {
+                let len = group.len();
+                child_r_indices[offset..offset + len].copy_from_slice(group);
+                offset += len;
             }
 
             (
-                (child_l_aabb, child_l_centroid, child_l_indices),
-                (child_r_aabb, child_r_centroid, child_r_indices),
+                (child_l.aabb, child_l.centroid, child_l_indices),
+                (child_r.aabb, child_r.centroid, child_r_indices),
             )
         })
     }
@@ -368,6 +403,45 @@ pub struct Shapes<'a, S> {
     ptr: *mut S,
     len: usize,
     marker: PhantomData<&'a S>,
+}
+
+/// Evaluates the `NUM_BUCKETS - 1` SAH split planes in `O(NUM_BUCKETS)` bucket joins using a
+/// right-to-left suffix scan and a running left prefix.
+fn select_best_split<T: BHValue, const D: usize>(
+    buckets: &[Bucket<T, D>; NUM_BUCKETS],
+    parent_surface_area: T,
+) -> (usize, Bucket<T, D>, Bucket<T, D>) {
+    let mut right = [Bucket::empty(); NUM_BUCKETS - 1];
+    let mut acc_r = buckets[NUM_BUCKETS - 1];
+    right[NUM_BUCKETS - 2] = acc_r;
+    for i in (0..(NUM_BUCKETS - 2)).rev() {
+        acc_r = Bucket::join_bucket(buckets[i + 1], &acc_r);
+        right[i] = acc_r;
+    }
+
+    let mut min_bucket = 0;
+    let mut min_cost = T::infinity();
+    let mut best_l = Bucket::empty();
+    let mut best_r = Bucket::empty();
+
+    let divide_by_parent = !(parent_surface_area > T::zero() && parent_surface_area.is_finite());
+
+    let mut acc_l = Bucket::empty();
+    for (i, child_r) in right.into_iter().enumerate() {
+        acc_l = Bucket::join_bucket(acc_l, &buckets[i]);
+        let mut cost = T::from(acc_l.size).unwrap() * acc_l.aabb.surface_area()
+            + T::from(child_r.size).unwrap() * child_r.aabb.surface_area();
+        if divide_by_parent {
+            cost /= parent_surface_area;
+        }
+        if cost < min_cost {
+            min_bucket = i;
+            min_cost = cost;
+            best_l = acc_l;
+            best_r = child_r;
+        }
+    }
+    (min_bucket, best_l, best_r)
 }
 
 #[repr(transparent)]
@@ -635,5 +709,162 @@ impl<T: BHValue, const D: usize> BvhNode<T, D> {
     /// Returns `true` if the node is a leaf node.
     pub fn is_leaf(&self) -> bool {
         matches!(self, Self::Leaf { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nalgebra::Point3;
+
+    use super::*;
+
+    fn brute_force_select_best_split<T: BHValue, const D: usize>(
+        buckets: &[Bucket<T, D>; NUM_BUCKETS],
+        parent_surface_area: T,
+    ) -> (usize, Bucket<T, D>, Bucket<T, D>) {
+        let mut min_bucket = 0;
+        let mut min_cost = T::infinity();
+        let mut best_l = Bucket::empty();
+        let mut best_r = Bucket::empty();
+        for i in 0..(NUM_BUCKETS - 1) {
+            let (l_buckets, r_buckets) = buckets.split_at(i + 1);
+            let child_l = l_buckets.iter().fold(Bucket::empty(), Bucket::join_bucket);
+            let child_r = r_buckets.iter().fold(Bucket::empty(), Bucket::join_bucket);
+            let cost = (T::from(child_l.size).unwrap() * child_l.aabb.surface_area()
+                + T::from(child_r.size).unwrap() * child_r.aabb.surface_area())
+                / parent_surface_area;
+            if cost < min_cost {
+                min_bucket = i;
+                min_cost = cost;
+                best_l = child_l;
+                best_r = child_r;
+            }
+        }
+        (min_bucket, best_l, best_r)
+    }
+
+    fn make_bucket(size: usize, min: [f32; 3], max: [f32; 3]) -> Bucket<f32, 3> {
+        if size == 0 {
+            return Bucket::empty();
+        }
+        let aabb = Aabb::with_bounds(
+            Point3::new(min[0], min[1], min[2]),
+            Point3::new(max[0], max[1], max[2]),
+        );
+        let center = aabb.center();
+        Bucket {
+            size,
+            aabb,
+            centroid: Aabb::with_bounds(center, center),
+        }
+    }
+
+    #[test]
+    fn test_select_best_split_matches_quadratic_across_split_positions() {
+        // Construct configurations whose optimal split lands at each of the 5 split planes (0..=4),
+        // including sparse/empty interior buckets.
+        let cases: [([Bucket<f32, 3>; NUM_BUCKETS], usize); 5] = [
+            // Best split at 0: bucket 0 isolated far left, buckets 1..=5 clustered right.
+            (
+                [
+                    make_bucket(1, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                    make_bucket(4, [100.0, 0.0, 0.0], [101.0, 1.0, 1.0]),
+                    make_bucket(4, [101.0, 0.0, 0.0], [102.0, 1.0, 1.0]),
+                    make_bucket(0, [0.0; 3], [0.0; 3]),
+                    make_bucket(4, [102.0, 0.0, 0.0], [103.0, 1.0, 1.0]),
+                    make_bucket(4, [103.0, 0.0, 0.0], [104.0, 1.0, 1.0]),
+                ],
+                0,
+            ),
+            // Best split at 1: gap between buckets 1 and 2.
+            (
+                [
+                    make_bucket(3, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                    make_bucket(3, [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+                    make_bucket(5, [100.0, 0.0, 0.0], [101.0, 1.0, 1.0]),
+                    make_bucket(5, [101.0, 0.0, 0.0], [102.0, 1.0, 1.0]),
+                    make_bucket(5, [102.0, 0.0, 0.0], [103.0, 1.0, 1.0]),
+                    make_bucket(5, [103.0, 0.0, 0.0], [104.0, 1.0, 1.0]),
+                ],
+                1,
+            ),
+            // Best split at 2: balanced gap between 2 and 3.
+            (
+                [
+                    make_bucket(4, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                    make_bucket(4, [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+                    make_bucket(4, [2.0, 0.0, 0.0], [3.0, 1.0, 1.0]),
+                    make_bucket(4, [100.0, 0.0, 0.0], [101.0, 1.0, 1.0]),
+                    make_bucket(4, [101.0, 0.0, 0.0], [102.0, 1.0, 1.0]),
+                    make_bucket(4, [102.0, 0.0, 0.0], [103.0, 1.0, 1.0]),
+                ],
+                2,
+            ),
+            // Best split at 3: gap between 3 and 4.
+            (
+                [
+                    make_bucket(5, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                    make_bucket(5, [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+                    make_bucket(5, [2.0, 0.0, 0.0], [3.0, 1.0, 1.0]),
+                    make_bucket(5, [3.0, 0.0, 0.0], [4.0, 1.0, 1.0]),
+                    make_bucket(3, [100.0, 0.0, 0.0], [101.0, 1.0, 1.0]),
+                    make_bucket(3, [101.0, 0.0, 0.0], [102.0, 1.0, 1.0]),
+                ],
+                3,
+            ),
+            // Best split at 4: bucket 5 isolated far right.
+            (
+                [
+                    make_bucket(4, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                    make_bucket(0, [0.0; 3], [0.0; 3]),
+                    make_bucket(4, [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+                    make_bucket(4, [2.0, 0.0, 0.0], [3.0, 1.0, 1.0]),
+                    make_bucket(4, [3.0, 0.0, 0.0], [4.0, 1.0, 1.0]),
+                    make_bucket(1, [100.0, 0.0, 0.0], [101.0, 1.0, 1.0]),
+                ],
+                4,
+            ),
+        ];
+
+        for (buckets, expected_split) in cases {
+            let parent_aabb = buckets
+                .iter()
+                .fold(Aabb::empty(), |acc, b| acc.join(&b.aabb));
+            let parent_sa = parent_aabb.surface_area();
+
+            let (opt_i, opt_l, opt_r) = select_best_split(&buckets, parent_sa);
+            let (ref_i, ref_l, ref_r) = brute_force_select_best_split(&buckets, parent_sa);
+
+            assert_eq!(opt_i, expected_split);
+            assert_eq!(opt_i, ref_i);
+            assert_eq!(opt_l.size, ref_l.size);
+            assert_eq!(opt_r.size, ref_r.size);
+            assert_eq!(opt_l.aabb, ref_l.aabb);
+            assert_eq!(opt_r.aabb, ref_r.aabb);
+            assert_eq!(opt_l.centroid, ref_l.centroid);
+            assert_eq!(opt_r.centroid, ref_r.centroid);
+        }
+    }
+
+    #[test]
+    fn test_select_best_split_degenerate_parent_surface_area() {
+        let buckets = [
+            make_bucket(2, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            make_bucket(0, [0.0; 3], [0.0; 3]),
+            make_bucket(0, [0.0; 3], [0.0; 3]),
+            make_bucket(0, [0.0; 3], [0.0; 3]),
+            make_bucket(0, [0.0; 3], [0.0; 3]),
+            make_bucket(2, [10.0, 0.0, 0.0], [11.0, 1.0, 1.0]),
+        ];
+
+        for parent_sa in [0.0_f32, f32::INFINITY] {
+            let (opt_i, opt_l, opt_r) = select_best_split(&buckets, parent_sa);
+            let (ref_i, ref_l, ref_r) = brute_force_select_best_split(&buckets, parent_sa);
+            assert_eq!(opt_i, ref_i);
+            assert_eq!(opt_l.size, ref_l.size);
+            assert_eq!(opt_r.size, ref_r.size);
+            assert_eq!(opt_l.aabb, ref_l.aabb);
+            assert_eq!(opt_r.aabb, ref_r.aabb);
+        }
     }
 }

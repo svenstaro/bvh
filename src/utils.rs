@@ -1,6 +1,6 @@
 //! Utilities module.
 
-use nalgebra::Scalar;
+use nalgebra::{Point, Scalar};
 use num_traits::Float;
 
 use crate::bounding_hierarchy::{BHShape, BHValue};
@@ -76,14 +76,16 @@ impl<T: BHValue, const D: usize> Bucket<T, D> {
         }
     }
 
-    /// Extend this [`Bucket`] by a shape with the given [`Aabb`].
-    pub fn add_aabb(&mut self, aabb: &Aabb<T, D>) {
+    /// Extend this [`Bucket`] by a shape with the given precomputed [`Aabb`] and center.
+    #[inline]
+    pub fn add_bounds(&mut self, aabb: &Aabb<T, D>, center: &Point<T, D>) {
         self.size += 1;
-        self.aabb = self.aabb.join(aabb);
-        self.centroid.grow_mut(&aabb.center());
+        self.aabb.join_mut(aabb);
+        self.centroid.grow_mut(center);
     }
 
     /// Join the contents of two [`Bucket`]'s.
+    #[inline]
     pub fn join_bucket(a: Bucket<T, D>, b: &Bucket<T, D>) -> Bucket<T, D> {
         Bucket {
             size: a.size + b.size,
@@ -100,9 +102,9 @@ pub(crate) fn joint_aabb_of_shapes<T: BHValue, const D: usize, Shape: BHShape<T,
     let mut aabb = Aabb::empty();
     let mut centroid = Aabb::empty();
     for index in indices {
-        let shape = shapes.get(*index);
-        aabb.join_mut(&shape.aabb());
-        centroid.grow_mut(&shape.aabb().center());
+        let shape_aabb = shapes.get(*index).aabb();
+        aabb.join_mut(&shape_aabb);
+        centroid.grow_mut(&shape_aabb.center());
     }
     (aabb, centroid)
 }
